@@ -33,16 +33,20 @@ const (
 
 // loginEndpoints 按 realm 返回设备授权三端点（auth/state、token、account）+ Origin。
 // realm=="global" → 国际版（workbuddy.ai 同域）；cn/非法/缺省 → CN（零回归）。
-func loginEndpoints(realm string) (state, token, account, origin string) {
+func loginEndpoints(realm string, platforms ...string) (state, token, account, origin string) {
+	platform := "CLI"
+	if len(platforms) > 0 && platforms[0] == "jetbrains" {
+		platform = "jetbrains"
+	}
 	if realm == "global" {
 		base := upstreamBaseGlobal
-		return base + "/v2/plugin/auth/state?platform=CLI",
+		return base + "/v2/plugin/auth/state?platform=" + platform,
 			base + "/v2/plugin/auth/token?state=",
 			base + "/v2/plugin/login/account?state=",
 			originRefererGlobal
 	}
 	base := upstreamBaseCN
-	return base + "/v2/plugin/auth/state?platform=CLI",
+	return base + "/v2/plugin/auth/state?platform=" + platform,
 		base + "/v2/plugin/auth/token?state=",
 		base + "/v2/plugin/login/account?state=",
 		originRefererCN
@@ -117,17 +121,22 @@ func doJSON(method, fullURL, bearer string, body io.Reader, origin string) (json
 // body 可带 {"realm":"global"}（缺省 cn）；state 会话记 realm，poll 同 realm 落盘。
 func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 	realm := "cn"
+	platform := "CLI"
 	if r.Body != nil {
 		var reqBody struct {
-			Realm string `json:"realm"`
+			Realm    string `json:"realm"`
+			Platform string `json:"platform"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<12)).Decode(&reqBody); err == nil {
 			if reqBody.Realm == "global" {
 				realm = "global"
 			}
+			if reqBody.Platform == "jetbrains" {
+				platform = "jetbrains"
+			}
 		}
 	}
-	epState, _, _, origin := loginEndpoints(realm)
+	epState, _, _, origin := loginEndpoints(realm, platform)
 	data, status, err := doJSON(http.MethodPost, epState, "", bytes.NewReader([]byte("{}")), origin)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, fmt.Sprintf("auth state (upstream %d): %v", status, err))
@@ -148,10 +157,10 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 			delete(p.logins, s)
 		}
 	}
-	p.logins[st.State] = loginSession{created: time.Now(), realm: realm}
+	p.logins[st.State] = loginSession{created: time.Now(), realm: realm, platform: platform}
 	p.loginMu.Unlock()
-	log.Printf("panel: 发起 OAuth 添加账号 realm=%s（state=%s...）", realm, st.State[:min(8, len(st.State))])
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "url": st.AuthURL, "state": st.State, "realm": realm})
+	log.Printf("panel: 发起 OAuth 添加账号 realm=%s platform=%s（state=%s...）", realm, platform, st.State[:min(8, len(st.State))])
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "url": st.AuthURL, "state": st.State, "realm": realm, "platform": platform})
 }
 
 // loginPoll 轮询登录态。未完成 → {done:false}；完成 → 建凭证、落盘、热加载、签到。
@@ -168,7 +177,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "unknown or expired state（请重新发起添加账号）")
 		return
 	}
-	_, epToken, epAcct, origin := loginEndpoints(sess.realm)
+	_, epToken, epAcct, origin := loginEndpoints(sess.realm, sess.platform)
 
 	// auth/token 是权威登录状态端点：pending 时业务 code 非 0（"login ing"）。
 	tokRaw, _, err := doJSON(http.MethodGet, epToken+state, "", nil, origin)

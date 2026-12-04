@@ -41,3 +41,13 @@ func TestLoginEndpoints(t *testing.T) {
 		})
 	}
 }
+
+func TestLoginEndpointsPlatform(t *testing.T) {
+	for _, tc := range []struct{ platform, want string }{{"CLI", "CLI"}, {"jetbrains", "jetbrains"}, {"unknown", "CLI"}} {
+		st, _, _, _ := loginEndpoints("cn", tc.platform)
+		want := "https://copilot.tencent.com/v2/plugin/auth/state?platform=" + tc.want
+		if st != want {
+			t.Errorf("platform %q: got %q want %q", tc.platform, st, want)
+		}
+	}
+}
