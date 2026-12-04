@@ -12,19 +12,18 @@ func mustJWT(t *testing.T, payload string) string {
 	return "hdr." + base64.RawURLEncoding.EncodeToString([]byte(payload)) + ".sig"
 }
 
-// TestIsEnterpriseSession 企业切换会话判定：JWT token_source=enterprise_switch
-// 视为企业上下文；无该声明 / 非 JWT / 空 token 一律否（老凭证零回归）；
-// enterpriseId 非空短路为真（与 IsEnterprise 同口径）。
+// TestIsEnterpriseSession 企业判定只看 enterpriseId；token_source 描述授权流程，
+// 不能将个人账号误判为企业账号。
 func TestIsEnterpriseSession(t *testing.T) {
 	cases := []struct {
 		name  string
 		token string
 		want  bool
 	}{
-		{"enterprise_switch", mustJWT(t, `{"sub":"u1","token_source":"enterprise_switch"}`), true},
+		{"enterprise_switch 不代表企业账号", mustJWT(t, `{"sub":"u1","token_source":"enterprise_switch"}`), false},
 		{"无 token_source 声明", mustJWT(t, `{"sub":"u1","scope":"openid profile"}`), false},
 		{"其他 token_source", mustJWT(t, `{"sub":"u1","token_source":"password"}`), false},
-		{"带填充 base64url", "hdr." + base64.URLEncoding.EncodeToString([]byte(`{"token_source":"enterprise_switch"}`)) + ".sig", true},
+		{"带填充 base64url enterprise_switch 不门控", "hdr." + base64.URLEncoding.EncodeToString([]byte(`{"token_source":"enterprise_switch"}`)) + ".sig", false},
 		{"payload 非 JSON", "hdr." + base64.RawURLEncoding.EncodeToString([]byte("not-json")) + ".sig", false},
 		{"非 JWT 形态", "opaque-token", false},
 		{"空 token", "", false},
@@ -45,10 +44,10 @@ func TestIsEnterpriseSession(t *testing.T) {
 		}
 	})
 
-	t.Run("企业切换会话不影响 IsEnterprise（计费口径隔离）", func(t *testing.T) {
+	t.Run("企业切换会话不影响企业判定", func(t *testing.T) {
 		a := &Auth{UID: "u1", AccessToken: mustJWT(t, `{"token_source":"enterprise_switch"}`)}
-		if a.IsEnterprise() {
-			t.Error("仅 token_source=enterprise_switch 不应翻转 IsEnterprise（额度查询仍走个人口径）")
+		if a.IsEnterprise() || a.IsEnterpriseSession() {
+			t.Error("仅 token_source=enterprise_switch 不应将账号判为企业账号")
 		}
 	})
 }

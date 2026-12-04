@@ -223,19 +223,12 @@ func (p *Panel) startGrowthQueue(concurrency int, growth bool) (started bool, to
 			if a.IsGlobal() {
 				return
 			}
-			// 企业版门控：同上（企业版无个人成长体系，任务端点上游一律 403）。
-			// 企业切换会话（token_source=enterprise_switch）同跳：任务列表读得到，
-			// 但执行后行为事件被上游静默丢弃（200 不计分）——每项都是零收益白跑
-			// （含 expert_5 等真实对话配额），故不入队并给出重登指引（见
-			// auth.IsEnterpriseSession）。
-			if a.IsEnterprise() {
-				return
-			}
+			// 真企业版无个人成长体系，不加入成长任务队列。
 			if a.IsEnterpriseSession() {
 				mu.Lock()
 				blockedAccounts = append(blockedAccounts, a.Nickname+"（"+a.UID+"）")
 				mu.Unlock()
-				log.Printf("panel: WARN 队列跳过 uid=%s nickname=%q：凭证为企业切换会话（token_source=enterprise_switch），成长任务行为事件会被上游静默丢弃；请移除该账号，在浏览器退出企业切换（个人身份）后重新登录", a.UID, a.Nickname)
+				log.Printf("panel: 跳过企业账号的成长任务 uid=%s nickname=%q（enterpriseId 非空）", a.UID, a.Nickname)
 				return
 			}
 			if growth {
@@ -281,14 +274,14 @@ func (p *Panel) startGrowthQueue(concurrency int, growth bool) (started bool, to
 		}
 	}
 	if len(items) == 0 {
-		log.Printf("panel: 队列启动：无可执行待办（企业切换会话跳过 %d 个账号）", len(blockedAccounts))
+		log.Printf("panel: 队列启动：无可执行待办（企业账号跳过 %d 个）", len(blockedAccounts))
 		q.mu.Lock()
 		q.running = false
 		q.startedAt = time.Time{}
 		q.mu.Unlock()
 		if len(blockedAccounts) > 0 {
 			sort.Strings(blockedAccounts)
-			return false, 0, -1, fmt.Sprintf("无法执行成长任务：%v 的凭证为企业切换会话（token_source=enterprise_switch）。请在浏览器切回个人身份后重新登录并更新该账号凭证。", blockedAccounts)
+			return false, 0, -1, fmt.Sprintf("无法执行成长任务：%v 为企业账号（enterpriseId 非空），不支持个人成长体系。", blockedAccounts)
 		}
 		return false, 0, 0, "全部账号没有待办任务"
 	}
