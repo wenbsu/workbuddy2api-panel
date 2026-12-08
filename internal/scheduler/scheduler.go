@@ -97,6 +97,11 @@ type Scheduler struct {
 	// 供面板「到期提醒」标注数据年龄：卡片展示的是这份快照，必须让年龄可读，
 	// 否则界面 5 秒轮询会让人误以为数据也是 5 秒级新鲜。
 	lastBalanceRefresh atomic.Int64
+
+	// authHealMu/authHealAt 401→refresh 求证的退避记账（uid → 上次求证成功时刻）。
+	authHealMu    sync.Mutex
+	authHealAt    map[string]time.Time
+	authHealLogAt map[string]time.Time
 }
 
 // New 构建。
@@ -613,8 +618,19 @@ func (s *Scheduler) RunKeepaliveNow() {
 			continue
 		}
 		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
-			log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
 			var ue *upstream.Error
+			// refresh token 失效 ≠ 账号不可用：AT 还没过期时 chat 仍正常。
+			// 这种号既不计 session dead（连续 3 次保活就会禁用掉健康号），也不打
+			// WARN——面板的错误汇总按 WARN 聚合，打 WARN 会让「保活失败」一直挂着。
+			// SessionDeadFails>0 例外：那说明 chat 侧已经真打过 401 且 refresh
+			// 求证死亡，此时 JWT 的 exp 是假的，再说「仍有效」是撒谎。
+			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && upstream.SessionDeadButUsable(a) && st.SessionDeadFails == 0 {
+				s.cfg.Pool.MarkRenewDead(st.UID)
+				log.Printf("INFO: keepalive %s: refresh token 已失效（%s）但 access token 仍有效，本轮跳过（对话仍可用）",
+					logfmt.Label(st.UID, st.Nickname), upstream.RefreshDeadKind(ue))
+				continue
+			}
+			log.Printf("WARN: keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
 			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && !st.Disabled {
 				if s.cfg.Pool.NoteSessionDead(st.UID) {
 					log.Printf("keepalive %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(st.UID, st.Nickname), pool.SessionDeadThreshold())
@@ -667,6 +683,7 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 			remain, total, expiring, earliestAt, earliestRemaining, buckets, err := s.cfg.Upstream.UserResourceSnapshot(a, expiringSoon)
 			if err != nil {
 				log.Printf("balance %s: %v", logfmt.Label(uid, a.Nickname), err)
+				s.noteBalanceAuthFailure(a, uid, err)
 				return
 			}
 			s.cfg.Pool.ReenableIfCredits(uid, remain, total)

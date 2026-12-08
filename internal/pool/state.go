@@ -30,6 +30,15 @@ func (p *Pool) Disable(uid, reason string) {
 // 即使账号已 disabled，计数仍累计并返回 false 前 N-1 次——但 keepalive 会跳过
 // disabled 号，实际只有「已 disabled 后复活且计数未清」这类场景才会走到这里。
 func (p *Pool) NoteSessionDead(uid string) bool {
+	return p.NoteSessionDeadWith(uid, sessionDeadReason)
+}
+
+// NoteSessionDeadWith 同 NoteSessionDead，但由调用方指定持久化 reason。
+//
+// 用途：网关层 401（APISIX `invalid_token`，无业务信封）与业务码 12153 是两种
+// 不同的死法，面板的「禁用原因」要把它们分开。计数/阈值语义与 12153 完全共用
+// （同一个 sessionDeadFails 计数，成功即由 ClearSessionDead 清零）。
+func (p *Pool) NoteSessionDeadWith(uid, reason string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
@@ -38,11 +47,26 @@ func (p *Pool) NoteSessionDead(uid string) bool {
 	}
 	e.sessionDeadFails++
 	if e.sessionDeadFails < sessionDeadThreshold {
+		p.dirty.Store(true) // 中间计数也落盘：重启丢进度会让「离禁用还差几次」重新从零学
 		return false
 	}
 	e.sessionDeadFails = 0
-	p.disableLocked(e, sessionDeadReason)
+	p.disableLocked(e, reason)
 	return true
+}
+
+// MarkRenewDead 标记「refresh token 已被上游判死、access token 仍有效」。
+//
+// 只做标记，不改选号/罚号口径：这种号 chat 仍 200，禁用它等于自己先断服；
+// 但面板必须能把它和「冷却/限流」分开。清零点与 sessionDeadFails 相同：
+// refresh 成功或人工复活。
+func (p *Pool) MarkRenewDead(uid string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e, ok := p.byUID[uid]; ok && !e.renewDead {
+		e.renewDead = true
+		p.dirty.Store(true)
+	}
 }
 
 // ClearSessionDead 清连续 12153 计数——账号被证明未死的任何时刻调用：
@@ -51,7 +75,15 @@ func (p *Pool) ClearSessionDead(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
-		e.sessionDeadFails = 0
+		if e.sessionDeadFails != 0 {
+			e.sessionDeadFails = 0
+			p.dirty.Store(true)
+		}
+		// 走到这里说明 refresh 刚刚成功 ⇒ 续期链路又通了，「不可续期」标记必须撤掉。
+		if e.renewDead {
+			e.renewDead = false
+			p.dirty.Store(true)
+		}
 	}
 }
 
@@ -66,6 +98,7 @@ func (p *Pool) ReviveDisabled(uid string) {
 		e.disabled = false
 		e.reason = ""
 		e.sessionDeadFails = 0
+		e.renewDead = false
 		p.dirty.Store(true)
 	}
 }
@@ -89,6 +122,7 @@ func (p *Pool) Revive(uid string) bool {
 	e.softStreak = 0
 	e.modelCooldowns = nil // 模型级限流豁免随冷却一并清（防泄漏到后续账号级限流）
 	e.sessionDeadFails = 0
+	e.renewDead = false
 	e.fails = 0
 	e.retryCount = 0
 	e.breakerUntil = time.Time{}
@@ -375,6 +409,14 @@ func (p *Pool) AuthByUID(uid string) *auth.Auth {
 	return nil
 }
 
+// accessExpiry access token 到期时刻（零值 = 未知）。
+func accessExpiry(e *entry) time.Time {
+	if e.a == nil || e.a.ExpiresAt <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(e.a.ExpiresAt, 0)
+}
+
 // AvailableUIDs 返回当前 healthy 且未占满在途名额的账号 UID 列表（按 UID 排序，稳定输出）。
 // 供会话粘性路由（internal/session）做快路径命中校验 + 双段分配；无可用返回空切片。
 func (p *Pool) AvailableUIDs() []string {
@@ -606,6 +648,8 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		Cooling:                  now.Before(e.until) || now.Before(e.breakerUntil),
 		Disabled:                 e.disabled,
 		Paused:                   e.paused,
+		RenewDead:                e.renewDead,
+		AccessExpires:            accessExpiry(e),
 		SuccessCount:             e.successCount,
 		ErrTotal:                 e.errTotal,
 		CheckinDone:              e.lastCheckinDay == now.Format("2006-01-02"),
@@ -616,6 +660,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		SoftStreak:               e.softStreak,
 		ModelCosts:               p.modelCostsStatusLocked(e, now),
 		ConsecutiveFails:         e.consecutiveFails,
+		SessionDeadFails:         e.sessionDeadFails,
 		DegradeUntil:             e.degradeUntil,
 		InFlight:                 int(e.inFlight.Load()),
 		BreakerFails:             e.fails,
